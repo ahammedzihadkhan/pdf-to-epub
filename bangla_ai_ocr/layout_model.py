@@ -189,6 +189,103 @@ def refine_boxes(gray, prob, boxes, thr):
     return sorted(kept)
 
 
+def _snap_out(gray, b, bg, max_grow=60):
+    """Grow box b outward until each side meets blank paper (the photo's white margin), at most
+    max_grow/1000 of the page per side. The grid boxes stop short of photo edges and crop them."""
+    h, w = gray.shape
+    y0, x0 = int(b[0] * h / 1000), int(b[1] * w / 1000)
+    y1, x1 = int(np.ceil(b[2] * h / 1000)), int(np.ceil(b[3] * w / 1000))
+    top, left = max(0, y0 - int(max_grow * h / 1000)), max(0, x0 - int(max_grow * w / 1000))
+    bottom, right = min(h, y1 + int(max_grow * h / 1000)), min(w, x1 + int(max_grow * w / 1000))
+    # grow only through photo-like bands (15%+ grey tones); printed text is black on white, so the box stops
+    # at a text line even when it sits a few pixels from the photo
+    blank = lambda s: s.size == 0 or ((s > 60) & (s < bg - 30)).mean() < 0.15
+    for _ in range(2):  # a wider box can reveal more photo on the other axis
+        while y0 > top and not blank(gray[max(0, y0 - 3):y0, x0:x1]):
+            y0 -= 1
+        while y1 < bottom and not blank(gray[y1:y1 + 3, x0:x1]):
+            y1 += 1
+        while x0 > left and not blank(gray[y0:y1, max(0, x0 - 3):x0]):
+            x0 -= 1
+        while x1 < right and not blank(gray[y0:y1, x1:x1 + 3]):
+            x1 += 1
+    return [y0 * 1000 / h, x0 * 1000 / w, y1 * 1000 / h, x1 * 1000 / w]
+
+
+def _merge_panels(boxes, gap=120, align=40):
+    """Join side-by-side boxes with the same top and bottom and a narrow gap: the panels of one figure.
+    Separate photos sit further apart (their own captions need room). -> (boxes, new index of each input box)"""
+    order = sorted(range(len(boxes)), key=lambda i: boxes[i][1])
+    groups = []  # [box, [input indices]]
+    for i in order:
+        b = boxes[i]
+        for g in groups:
+            k = g[0]
+            if abs(k[0] - b[0]) <= align and abs(k[2] - b[2]) <= align and -align < b[1] - k[3] <= gap:
+                g[0] = [min(k[0], b[0]), k[1], max(k[2], b[2]), max(k[3], b[3])]
+                g[1].append(i)
+                break
+        else:
+            groups.append([list(b), [i]])
+    groups.sort(key=lambda g: g[0])
+    idx = [0] * len(boxes)
+    for n, (_, members) in enumerate(groups):
+        for i in members:
+            idx[i] = n
+    return [g[0] for g in groups], idx
+
+
+def tidy_boxes(gray, boxes):
+    """Final touch on local boxes: reach the photo edges, then join panels of one figure. -> (boxes, index map)"""
+    if not boxes:
+        return [], []
+    bg = float(np.percentile(gray, 95)) - 15
+    return _merge_panels([_snap_out(gray, b, bg) for b in boxes])
+
+
+def tidy_cache(prefix, root=ROOT):
+    """Apply tidy_boxes to pages already read offline (<prefix>_local_ocr_cache), renumber their [PHOTO_n]
+    marks, and drop stale crops of changed pages so the crop stage cuts them again. -> changed page names"""
+    import re
+    cache, pages, figs = (Path(root) / f"{prefix}{s}" for s in ("_local_ocr_cache", "_pages", "_figures"))
+    changed = []
+    for f in sorted(cache.glob("page_*.json")):
+        d = json.loads(f.read_text(encoding="utf-8"))
+        photos = d.get("photos") or []
+        old = [norm_box((p or {}).get("box_2d")) for p in photos]
+        if not old or None in old or any(p.get("source") != "local" for p in photos):
+            continue  # Gemini boxes are left as they are
+        gray = imread(pages / f"{f.stem}.jpg", cv2.IMREAD_GRAYSCALE)
+        if gray is None:
+            continue
+        new, idx = tidy_boxes(gray, old)
+        if len(new) == len(old) and np.allclose(new, old, atol=1):
+            continue
+        seen = set()
+
+        def renumber(m):
+            i = int(m.group(1))
+            j = idx[i] if i < len(idx) else None
+            if j is None or j in seen:
+                return ""  # merged panels: one mark for the whole figure
+            seen.add(j)
+            return f"[PHOTO_{j}]"
+
+        d["content_markdown"] = re.sub(r"\[PHOTO_(\d+)\]", renumber, d.get("content_markdown") or "")
+        d["photos"] = [{"box_2d": [round(v, 1) for v in b], "caption": "", "source": "local"} for b in new]
+        f.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+        changed.append(f.stem)
+    idx_file = figs / "figures_index.json"
+    if changed and idx_file.exists():
+        recs = json.loads(idx_file.read_text(encoding="utf-8"))
+        for r in recs:
+            if r["page"] in changed:
+                (figs / r["file"]).unlink(missing_ok=True)
+        keep = [r for r in recs if r["page"] not in changed]
+        idx_file.write_text(json.dumps(keep, ensure_ascii=False, indent=2), encoding="utf-8")
+    return changed
+
+
 def iou_inter(a, b):
     return max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
 
@@ -373,8 +470,10 @@ class LayoutModel:
         X = page_features(img_bgr)
         prob = self.clf.predict_proba(X)[:, 1]
         boxes = boxes_from_prob(prob, *self.arm)
+        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
         if self.refine:
-            boxes = refine_boxes(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), prob, boxes, self.arm[0])
+            boxes = refine_boxes(gray, prob, boxes, self.arm[0])
+        boxes = tidy_boxes(gray, boxes)[0]
         return {"format": page_format(boxes, float(X[:, 2].mean())), "photos": boxes}
 
 
@@ -387,9 +486,14 @@ def main():
     t.add_argument("--sleep", type=float, default=0.0, help="seconds to pause per page (cooler CPU)")
     pr = sub.add_parser("predict")
     pr.add_argument("images", nargs="+")
+    td = sub.add_parser("tidy", help="fix photo boxes of pages already read offline (edges, split figures)")
+    td.add_argument("prefix", help="book work-folder prefix, e.g. mahatirtha")
     args = ap.parse_args()
     if args.cmd == "train":
         train(args.rounds, args.sleep, args.episodes)
+    elif args.cmd == "tidy":
+        changed = tidy_cache(args.prefix)
+        print(f"{len(changed)} page(s) updated: {', '.join(changed)}")
     else:
         m = LayoutModel()
         for f in args.images:

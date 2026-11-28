@@ -38,3 +38,6 @@ bangla_ai_ocr/models/rl_finetuned/
 *_ocr_cache/
 *_figures/
 *_dataset/
+
+# Rust desktop app build output
+app/target/

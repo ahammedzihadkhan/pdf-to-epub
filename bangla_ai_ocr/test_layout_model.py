@@ -4,7 +4,25 @@ import cv2
 
 from bangla_ai_ocr.layout_model import (
     GRID_W, GRID_H, page_features, norm_box, cell_labels, boxes_from_prob, page_f1, page_format, refine_boxes,
+    tidy_boxes,
 )
+
+
+def test_tidy_reaches_photo_edges_and_joins_panels():
+    gray = np.full((1000, 1000), 250, np.uint8)
+    rng = np.random.default_rng(0)
+    gray[200:500, 100:480] = rng.integers(40, 200, (300, 380))   # left panel
+    gray[200:500, 520:900] = rng.integers(40, 200, (300, 380))   # right panel, 40px gap: one figure
+    out, idx = tidy_boxes(gray, [[250, 150, 450, 430], [250, 570, 450, 850]])  # grid boxes stop short
+    assert len(out) == 1 and idx == [0, 0]
+    assert np.allclose(out[0], [200, 100, 500, 900], atol=2)
+    # photos far apart (each with room for its own caption) stay separate
+    gray2 = np.full((1000, 1000), 250, np.uint8)
+    gray2[200:500, 50:350] = rng.integers(40, 200, (300, 300))
+    gray2[200:500, 650:950] = rng.integers(40, 200, (300, 300))
+    out2, idx2 = tidy_boxes(gray2, [[220, 70, 480, 330], [220, 670, 480, 930]])
+    assert len(out2) == 2 and idx2 == [0, 1]
+    assert tidy_boxes(gray2, []) == ([], [])
 
 
 def test_norm_box_handles_gemini_quirks():

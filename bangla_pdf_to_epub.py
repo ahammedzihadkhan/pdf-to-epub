@@ -56,12 +56,17 @@ PDF_PATH = OUTPUT_EPUB = PAGES_DIR = FIGURES_DIR = OCR_CACHE = LOCAL_CACHE = DAT
 BOOK_TITLE = BOOK_AUTHOR = ""
 
 
+def book_prefix(pdf_path):
+    """Work-folder prefix for a book: its file name with unsafe characters replaced."""
+    return re.sub(r'[\\/:*?"<>|।\s]+', '_', Path(pdf_path).stem).strip('_')[:60] or "book"
+
+
 def configure(pdf_path, out_epub=None, prefix=None, title=None, author=""):
     global PDF_PATH, OUTPUT_EPUB, PAGES_DIR, FIGURES_DIR, OCR_CACHE, LOCAL_CACHE, DATASET_DIR
     global LAYOUT_REPORT, BOOK_TITLE, BOOK_AUTHOR, _RUNNING_HEADER_NOISE
     PDF_PATH = Path(pdf_path)
     OUTPUT_EPUB = Path(out_epub) if out_epub else PDF_PATH.with_suffix(".epub")
-    prefix = prefix or re.sub(r'[\\/:*?"<>|।\s]+', '_', PDF_PATH.stem).strip('_')[:60] or "book"
+    prefix = prefix or book_prefix(PDF_PATH)
     PAGES_DIR = BASE_DIR / f"{prefix}_pages"
     FIGURES_DIR = BASE_DIR / f"{prefix}_figures"
     OCR_CACHE = BASE_DIR / f"{prefix}_ocr_cache"
@@ -112,10 +117,10 @@ RULES:
 
 3. PAGE NUMBER FOOTERS — SKIP COMPLETELY:
    The very last element on most pages is a lone page number (e.g. ৩১, 55).
-   Footnote references (small superscript numbers or text after a dash/line at
-   the bottom) are also footer content. DO NOT include page numbers or
-   footnote markers in content_markdown. Capture the actual footnote body text
-   in the "footnotes" field instead.
+   DO NOT include page numbers in content_markdown.
+   FOOTNOTES: keep each footnote marker in content_markdown right after the word it belongs to, exactly as
+   printed (e.g. ১, 2, *), with no space before it. Put the footnote body text in the "footnotes" field,
+   one footnote per line, each line starting with its marker (e.g. "১ এই তথ্য ...").
 
 4. Transcribe ALL Bengali and English body text verbatim. Fix minor OCR
    mistakes but keep the original tone, style and wording intact.
@@ -144,7 +149,7 @@ RULES:
   "heading": "Major chapter title string, or null",
   "raw_text": "Raw Bengali text exactly as printed (before correction)",
   "content_markdown": "Body text only — no running header, no running footer, no page number, no footnote markers. Verse lines on separate lines. Sub-sections as **bold** text. [PHOTO_N] for real images only.",
-  "footnotes": "Footnote body text from bottom of page, or null",
+  "footnotes": "Footnotes from the bottom of the page, one per line, each starting with its marker, or null",
   "photos": [
     {
       "box_2d": [ymin, xmin, ymax, xmax],
@@ -163,13 +168,12 @@ def pdf_to_images(pdf_path: Path, dpi: int = 150):
     page_data = []
     new_count = 0
     for i in tqdm(range(len(doc)), desc="PDF -> Images"):
-        page = doc[i]
         img_path = PAGES_DIR / f"page_{i:04d}.jpg"
-        if not img_path.exists():
-            pix = page.get_pixmap(dpi=dpi)
-            pix.save(str(img_path))
+        if not img_path.exists():  # open a page only when it must be drawn: MuPDF keeps opened pages in RAM
+            doc[i].get_pixmap(dpi=dpi).save(str(img_path))
             new_count += 1
         page_data.append({"img_path": img_path, "page_num": i})
+    doc.close()  # ~650 MB on a 339-page scan; left open it starved the OCR of memory on 8 GB PCs
     print(f"  {len(page_data)} pages total, {new_count} newly extracted.")
     return page_data
 
@@ -294,9 +298,26 @@ def _split_heading(lines, page_h, low_start_ok=True):
     return None, lines
 
 
-def _local_page_json(engine, img_bgr, photos, fix=None):
-    """EasyOCR the page with photo regions blanked out; [PHOTO_i] placed in reading order.
-    fix: optional learned text corrector (bangla_ai_ocr/text_corrector.py), applied after the rule-based one."""
+def _ocria_lines(lp, img):
+    """OCRia-nano-1 (via liteparse) text lines in EasyOCR's (box, text, conf) form, in image pixels."""
+    pg = lp.parse(cv2.imencode(".png", img)[1].tobytes()).pages[0]
+    s = img.shape[1] / pg.width  # liteparse reports PDF points, top-left origin
+    return [([[it.x * s, it.y * s], [(it.x + it.width) * s, it.y * s],
+              [(it.x + it.width) * s, (it.y + it.height) * s], [it.x * s, (it.y + it.height) * s]],
+             it.text, it.confidence) for it in pg.text_items if it.text.strip()]
+
+
+def _ocria_parser(workers):
+    from liteparse import LiteParse, models
+    if not any(m.name == "ocria-nano" and m.complete for m in models.list()):
+        models.pull("ocria-nano")  # once: ~70 MB of ONNX models + runtime
+    return LiteParse(ocr_backend="ocria-nano", output_format="json", quiet=True, num_workers=workers)
+
+
+def _local_page_json(engine, img_bgr, photos, fix=None, read=None):
+    """OCR the page with photo regions blanked out; [PHOTO_i] placed in reading order.
+    fix: optional learned text corrector (bangla_ai_ocr/text_corrector.py), applied after the rule-based one.
+    read: optional line reader returning EasyOCR-style (box, text, conf); default is EasyOCR."""
     fix = fix or (lambda s: s)
     from easyocr.utils import get_paragraph
     h, w = img_bgr.shape[:2]
@@ -304,8 +325,8 @@ def _local_page_json(engine, img_bgr, photos, fix=None):
     for y0, x0, y1, x1 in photos:
         cv2.rectangle(prep, (int(x0 * w / 1000), int(y0 * h / 1000)), (int(x1 * w / 1000), int(y1 * h / 1000)), 255, -1)
     # same as readtext(paragraph=True), but line heights are still known for the heading rule
-    heading, lines = _split_heading(engine.easyocr_reader.readtext(prep, detail=1, paragraph=False), h,
-                                    low_start_ok=not photos)  # text under a photo starts low too
+    raw = read(prep) if read else engine.easyocr_reader.readtext(prep, detail=1, paragraph=False)
+    heading, lines = _split_heading(raw, h, low_start_ok=not photos)  # text under a photo starts low too
     items = [(min(pt[1] for pt in box), html.escape(fix(engine.corrector.correct_text(text))))
              for box, text in (get_paragraph(lines, x_ths=1, y_ths=0.5) if lines else [])]
     items += [(b[0] * h / 1000, f"[PHOTO_{i}]") for i, b in enumerate(photos)]
@@ -317,8 +338,9 @@ def _local_page_json(engine, img_bgr, photos, fix=None):
     }
 
 
-def run_layout_stage(page_data, offline_text=True, threads=2, sleep=0.0, progress=None, checkpoint=None):
-    print("\n[STAGE 2] Local layout model + offline OCR")
+def run_layout_stage(page_data, offline_text=True, threads=2, sleep=0.0, progress=None, checkpoint=None,
+                     ocr="easyocr"):
+    print(f"\n[STAGE 2] Local layout model + offline OCR ({ocr})")
     sys.path.insert(0, str(BASE_DIR))
     from bangla_ai_ocr.layout_model import LayoutModel, MODEL_PATH, norm_box, page_f1, imread
     from bangla_ai_ocr.text_corrector import TextCorrector, MODEL_PATH as CORRECTOR_PATH
@@ -327,7 +349,7 @@ def run_layout_stage(page_data, offline_text=True, threads=2, sleep=0.0, progres
     if model is None:
         print("  No layout model: photos only come from Gemini. Train: python -m bangla_ai_ocr.layout_model train")
     fix = TextCorrector().fix if CORRECTOR_PATH.exists() else None  # trained: python -m bangla_ai_ocr.text_corrector train
-    engine = None
+    engine = read = None
     body = page_data[1:]  # page 1 is always the cover, never OCR'd
     with open(LAYOUT_REPORT, "w", encoding="utf-8") as rep:
         for k, p in enumerate(body, 1):
@@ -355,8 +377,11 @@ def run_layout_stage(page_data, offline_text=True, threads=2, sleep=0.0, progres
                     import torch
                     torch.set_num_threads(threads)
                     from bangla_ai_ocr.hybrid_engine import HybridBanglaOCR
-                    engine = HybridBanglaOCR()
-                data = _local_page_json(engine, img, res["photos"], fix)
+                    engine = HybridBanglaOCR(use_easyocr=ocr != "ocria")
+                    if ocr == "ocria":
+                        lp = _ocria_parser(threads)
+                        read = lambda im: _ocria_lines(lp, im)
+                data = _local_page_json(engine, img, res["photos"], fix, read)
                 data["page_format"] = res["format"]
                 loc.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
                 print(f"  [{k}/{len(body)}] {stem}: {res['format']}, {len(res['photos'])} photo(s)")
@@ -444,6 +469,11 @@ figcaption {
     color: #555;
     margin-top: 0.4em;
 }
+a.noteref { text-decoration: none; }
+a.noteref sup { font-size: 0.7em; line-height: 0; }
+div.footnotes { border-top: 1px solid #ccc; margin-top: 1em; padding-top: 0.4em; }
+div.footnotes aside p { font-size: 0.80em; color: #555; margin: 0.2em 0; text-indent: 0; text-align: left; }
+div.footnotes aside a { text-decoration: none; }
 p.footnote {
     font-size: 0.80em;
     color: #666;
@@ -674,6 +704,76 @@ def _clean_content(md: str, chapter_title: str,
     return '\n'.join(lines)
 
 
+# ── Footnotes ────────────────────────────────────────────────────────────────
+_MARK = r"(?:[0-9০-৯]{1,2}|\*{1,3}|[†‡§]|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,2})"
+_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯⁰¹²³⁴⁵⁶⁷⁸⁹", "01234567890123456789")
+_NOTE_START = re.compile(rf"^\s*({_MARK})(?:[.।)]\s*|\s+)(\S.*)$")
+
+
+def _mark_variants(mark):
+    """The same footnote mark written as ASCII, Bangla or superscript digits."""
+    key = mark.translate(_DIGITS)
+    if not key.isdigit():
+        return [mark]
+    return list(dict.fromkeys([mark, key, key.translate(str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯")),
+                               key.translate(str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹"))]))
+
+
+def _ref_pattern(mark):
+    """A mark stuck to the end of a word (no space before it), followed by a word break."""
+    alts = "|".join(re.escape(v) for v in sorted(_mark_variants(mark), key=len, reverse=True))
+    return re.compile(rf"(?<=[^\s0-9০-৯⁰-⁹*†‡§<>])({alts})(?=[\s,।;:!?'\"’”)\]]|$)")
+
+
+def _parse_notes(text):
+    """Footnote text -> [(mark, text)]; a line starting with a mark begins a new note."""
+    notes = []
+    for line in (text or "").splitlines():
+        m = _NOTE_START.match(line)
+        if m:
+            notes.append([m.group(1), m.group(2).strip()])
+        elif line.strip():
+            if notes:
+                notes[-1][1] += " " + line.strip()
+            else:
+                notes.append(["", line.strip()])
+    return [tuple(n) for n in notes]
+
+
+def link_footnotes(content, footnotes, page_id):
+    """-> (content with footnote marks turned into links, [(note id, ref id or None, mark, text)]).
+    Notes come from the "footnotes" field, and from trailing paragraphs that start with a mark which also
+    sits right after a word in the page text (offline pages keep their footnotes in the text)."""
+    paras = re.split(r"\n{2,}", (content or "").strip())
+    trailing = []
+    while len(paras) > 1:
+        m = _NOTE_START.match(paras[-1].replace("\n", " "))
+        if not (m and _ref_pattern(m.group(1)).search("\n\n".join(paras[:-1]))):
+            break
+        trailing.insert(0, (m.group(1), m.group(2).strip()))
+        paras.pop()
+    body = "\n\n".join(paras)
+    out = []
+    for i, (mark, text) in enumerate(_parse_notes(footnotes) + trailing, 1):
+        fid, rid = f"fn-{page_id}-{i}", f"ref-{page_id}-{i}"
+        shown = html.escape(mark).replace("*", "&#42;")  # never read as markdown emphasis
+        link = f'<a class="noteref" epub:type="noteref" href="#{fid}" id="{rid}"><sup>{shown}</sup></a>'
+        body, n = _ref_pattern(mark).subn(link, body, count=1) if mark else (body, 0)
+        out.append((fid, rid if n else None, shown, text))
+    return body, out
+
+
+def _render_notes(notes):
+    """EPUB 3 footnotes: readers show them as pop-ups from the linked mark."""
+    if not notes:
+        return ""
+    items = []
+    for fid, rid, mark, text in notes:
+        back = f'<a href="#{rid}">{mark}</a> ' if rid else (f"{mark} " if mark else "")
+        items.append(f'<aside epub:type="footnote" id="{fid}"><p>{back}{text}</p></aside>')
+    return '<div class="footnotes">' + "".join(items) + "</div>"
+
+
 def build_epub(page_data, figures_index: list, output_file: Path):
     print(f"\n[STAGE 6] Building EPUB: {output_file.name}")
     print("  Pass 1: collecting all page OCR data...")
@@ -803,6 +903,7 @@ def build_epub(page_data, figures_index: list, output_file: Path):
 
             # Clean running headers and page-number footers from content
             content_md = _clean_content(raw_content, chapter_title, all_chapter_titles)
+            content_md, notes = link_footnotes(content_md, footnote_text, page_stem)
 
             # If the page itself had a sub-section heading, it is now inside
             # content_md as **bold** text — no special treatment needed.
@@ -844,18 +945,16 @@ def build_epub(page_data, figures_index: list, output_file: Path):
                         f'\n<figure><img src="{ep}" alt="{fig.get("label", "")}"/>{cap_html}</figure>\n'
                     )
 
-            # Render footnotes in a styled block at the bottom
-            if footnote_text and footnote_text.strip():
-                html_blocks.append(
-                    f'<hr/>\n<p class="footnote">{footnote_text.strip()}</p>'
-                )
+            # Footnotes at the end of the page, linked both ways with their marks
+            if notes:
+                html_blocks.append(_render_notes(notes))
 
         html_body = "\n".join(html_blocks).strip()
         if not html_body:
             continue
 
         full_html = (
-            f'<html xmlns="http://www.w3.org/1999/xhtml">\n'
+            f'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">\n'
             f'<head><title>{chapter_title}</title>'
             f'<link rel="stylesheet" type="text/css" href="style/main.css"/></head>\n'
             f'<body>\n<h1>{html.escape(chapter_title)}</h1>\n{html_body}\n</body>\n</html>'
@@ -893,17 +992,22 @@ def build_epub(page_data, figures_index: list, output_file: Path):
 # MAIN
 # ═════════════════════════════════════════════════════════════════════════════
 def run(pdf, api_key=None, epub_out=None, progress_callback=None, prefix=None, title=None,
-        author="", dpi=150, workers=2, threads=2, sleep=0.0, checkpoint=None):
-    """Whole pipeline. api_key=None -> fully offline. checkpoint() runs before each page (pause/stop). Returns the EPUB path."""
+        author="", dpi=150, workers=2, threads=2, sleep=0.0, checkpoint=None, ocr="easyocr", review=False):
+    """Whole pipeline. api_key=None -> fully offline. checkpoint() runs before each page (pause/stop).
+    review=True stops once every page is read and returns None, so the photo boxes can be checked by hand;
+    the next run (review=False) skips the read pages, crops the photos and builds the EPUB. Returns the EPUB path."""
     configure(pdf, epub_out, prefix, title, author)
     page_data = pdf_to_images(PDF_PATH, dpi=dpi)
     if api_key:
         run_gemini_ocr(page_data, api_key, workers, progress_callback, checkpoint)
     else:
         print("\n[STAGE 1] Gemini OCR — no API key, running fully offline")
-    run_layout_stage(page_data, True, threads, sleep, progress_callback, checkpoint)
+    run_layout_stage(page_data, True, threads, sleep, progress_callback, checkpoint, ocr)
     if checkpoint:
         checkpoint()  # a Stop pressed during the last page ends the run here
+    if review:
+        print("\n[REVIEW] All pages read. Check the photo boxes, then build the EPUB.")
+        return None
     figures_index = run_figure_detection(page_data)
     build_epub(page_data, figures_index, OUTPUT_EPUB)
     return OUTPUT_EPUB
@@ -921,13 +1025,15 @@ def main():
     ap.add_argument("--workers", type=int, default=2, help="parallel Gemini requests")
     ap.add_argument("--threads", type=int, default=2, help="CPU threads for OCR (fewer = cooler, slower)")
     ap.add_argument("--sleep", type=float, default=0.0, help="pause seconds after each OCR'd page")
+    ap.add_argument("--ocr", choices=["easyocr", "ocria"], default="easyocr",
+                    help="offline text reader: easyocr (better conjuncts) or ocria (OCRia-nano-1, ~20x faster)")
     args = ap.parse_args()
 
     if not Path(args.pdf).exists():
         sys.exit(f"ERROR: PDF not found: {args.pdf}")
     out = run(args.pdf, None if args.offline else get_api_key(), args.out, prefix=args.prefix,
               title=args.title, author=args.author, dpi=args.dpi, workers=args.workers,
-              threads=args.threads, sleep=args.sleep)
+              threads=args.threads, sleep=args.sleep, ocr=args.ocr)
     print(f"\n=== DONE === {out}")
 
 
