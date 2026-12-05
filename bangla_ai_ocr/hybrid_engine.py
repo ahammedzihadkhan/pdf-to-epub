@@ -1,14 +1,23 @@
 import sys
 import re
+import warnings
 import cv2
 import torch
 import numpy as np
 from pathlib import Path
 from PIL import Image
 
-sys.stdout.reconfigure(encoding='utf-8')
+try:
+    sys.stdout.reconfigure(encoding='utf-8')
+except Exception:  # windowed .exe has no real stdout
+    pass
 
 from .rl_spell_corrector import RLSpellCorrector
+from .layout_model import imread
+
+# CPU mode is expected on this laptop; keep these GPU notices out of the app log
+warnings.filterwarnings("ignore", message="CUDA initialization")
+warnings.filterwarnings("ignore", message=".*pin_memory")
 
 class HybridBanglaOCR:
     """
@@ -19,18 +28,20 @@ class HybridBanglaOCR:
     3. Neural Recognition: 2-Stage Fine-Tuned TrOCR Vision Transformer
     4. Post-Correction: Reinforcement Learning & Language-Model Spell Corrector
     """
-    def __init__(self, model_checkpoint_dir: Path = None):
+    def __init__(self, model_checkpoint_dir: Path = None, use_easyocr: bool = True):
         print("🚀 Initializing Unified Hybrid Bangla AI OCR Engine...")
-        
+
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.corrector = RLSpellCorrector()
-        
-        # Load EasyOCR fallback
-        try:
-            import easyocr
-            self.easyocr_reader = easyocr.Reader(['bn', 'en'], gpu=torch.cuda.is_available())
-        except Exception as e:
-            self.easyocr_reader = None
+
+        # Load EasyOCR fallback (skipped when OCRia-nano reads the text, to save RAM)
+        self.easyocr_reader = None
+        if use_easyocr:
+            try:
+                import easyocr
+                self.easyocr_reader = easyocr.Reader(['bn', 'en'], gpu=torch.cuda.is_available())
+            except Exception as e:
+                self.easyocr_reader = None
 
         # Load Neural TrOCR Model if checkpoint is available
         self.trocr_model = None
@@ -79,7 +90,7 @@ class HybridBanglaOCR:
 
     def transcribe_page(self, image_path: Path) -> str:
         """Complete end-to-end pipeline: Preprocess ➔ Detect ➔ Recognize ➔ RL Refine."""
-        img = cv2.imread(str(image_path))
+        img = imread(image_path)
         if img is None:
             return ""
             
